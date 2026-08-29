@@ -18,11 +18,22 @@
 #define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
 #endif
 
+#ifdef AMD_GPU
+// This kernel strides the row by get_max_sub_group_size() and reduces within a
+// single subgroup, so the work-group the host launches must be exactly one
+// subgroup wide. Mesa/ACO otherwise picks the wave width per kernel from
+// register pressure and can disagree with the width the host dispatches for.
+#define AMD_REQD_WG_SIZE __attribute__((reqd_work_group_size(AMD_WAVE_SIZE, 1, 1)))
+#else
+#define AMD_REQD_WG_SIZE
+#endif
+
 #define N_F16_F32 4
 
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
+AMD_REQD_WG_SIZE
 kernel void kernel_mul_mat_f16_f32(
         global char * src0,
         ulong offset0,

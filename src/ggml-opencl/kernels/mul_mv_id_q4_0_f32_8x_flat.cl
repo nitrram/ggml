@@ -84,10 +84,26 @@ inline float block_q_4_0_dot_y_flat(
 #define N_DST 8 // each SIMD group works on 8 rows
 #define N_SIMDGROUP 1 // number of SIMD groups in a thread group
 #define N_SIMDWIDTH 16 // subgroup size
-#elif defined (ADRENO_GPU)
+#elif defined (ADRENO_GPU) || defined (AMD_GPU)
 #define N_DST 8
 #define N_SIMDGROUP 1
+#ifdef AMD_GPU
+// AMD is wave64 on GCN and wave32 on RDNA; the host passes the detected width.
+#define N_SIMDWIDTH AMD_WAVE_SIZE
+#else
 #define N_SIMDWIDTH 64
+#endif
+
+#endif
+
+#ifdef AMD_GPU
+// Mesa/ACO chooses the wave width per kernel from register pressure, which can
+// disagree with the width this kernel was compiled for. Pinning the work-group
+// size forces the two to match; without it the kernel indexes with one width
+// while the hardware runs another.
+#define AMD_REQD_WG_SIZE __attribute__((reqd_work_group_size(N_SIMDWIDTH, N_SIMDGROUP, 1)))
+#else
+#define AMD_REQD_WG_SIZE
 #endif
 
 inline void mul_vec_q_n_f32_8x_flat(
@@ -113,13 +129,16 @@ inline void mul_vec_q_n_f32_8x_flat(
 
     int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * N_DST;
 
-    int i12 = im%ne12;
-    int i13 = im/ne12;
+    // im is 0 here: the expert is already selected by the caller, so the i12/r2 and
+    // i13/r3 broadcast terms of the plain mul_mv kernel are structurally zero. They
+    // are dropped rather than computed: mul_mat_id is dispatched with r2 = ne12/ne02,
+    // which is 0 whenever there are more experts than src1 rows, and dividing by it
+    // is undefined behaviour that corrupts the offsets on some drivers.
 
     // The number of scales is the same as the number of blocks.
-    ulong offset0_d = first_row * nb + (i12/r2)*(nb*ne01) + (i13/r3)*(nb*ne01*ne02);
+    ulong offset0_d = first_row * nb;
     // Each block contains QK4_0/2 uchars, hence offset for qs is as follows.
-    ulong offset0_q = (first_row * nb + (i12/r2)*(nb*ne01) + (i13/r3)*(nb*ne01*ne02)) * QK4_0/2;
+    ulong offset0_q = (first_row * nb) * QK4_0/2;
 
     global uchar * x = (global uchar *) src0_q + offset0_q;
     global half  * d = (global half  *) src0_d + offset0_d;
@@ -232,6 +251,7 @@ REQD_SUBGROUP_SIZE_16
 #elif defined (ADRENO_GPU)
 REQD_SUBGROUP_SIZE_64
 #endif
+AMD_REQD_WG_SIZE
 kernel void kernel_mul_mv_id_q4_0_f32_8x_flat(
         global char  *  src0_q,
         global half  *  src0_d,

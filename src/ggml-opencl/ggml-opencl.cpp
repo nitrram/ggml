@@ -33,6 +33,12 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 
 #include <CL/cl.h>
 
+// cl_amd_device_attribute_query; only cl.h is included, so provide the token
+// when the SDK headers do not.
+#ifndef CL_DEVICE_WAVEFRONT_WIDTH_AMD
+#define CL_DEVICE_WAVEFRONT_WIDTH_AMD 0x4043
+#endif
+
 #include <inttypes.h>
 #include <string.h>
 
@@ -112,17 +118,84 @@ static fastdiv_vals init_fastdiv_values(uint64_t d_64) {
 enum GPU_FAMILY {
     ADRENO,
     INTEL,
+    AMD,
     UNKNOWN,
 };
 
-enum ADRENO_GPU_GEN {
-    ADRENO_UNKNOWN,
-    A6X,
-    A7X,
-    A8X,
-    X1E,
-    X2E,
+enum class ADRENO_GPU_GEN : int8_t {
+    ADRENO_UNKNOWN = 0,
+    A6X = 1,
+    A7X = 2,
+    A8X = 3,
+    X1E = 4,
+    X2E = 5,
 };
+
+// AMD GCN/RDNA generations we distinguish. Polaris (GCN4, gfx803) is the
+// oldest one that is supported: wave64, no packed fp16 math and no dp4a
+// (the dot-product kernels are already gated on cl_khr_integer_dot_product).
+enum class AMD_GPU_GEN : int8_t {
+  AMD_GEN_UNKNOWN = 0,
+  POLARIS = 1,
+  REMBRANDT = 2,
+};
+
+// Wave width the kernels are compiled and dispatched for. Adreno is always
+// wave64 and Intel always wave32; AMD is either, so its width is detected per
+// device (CL_DEVICE_WAVEFRONT_WIDTH_AMD, falling back to the generation table)
+// and carried in the contexts as wave_size. Returns -1 for an unsupported
+// family so callers can reject the device.
+static int gpu_family_wave_size(GPU_FAMILY family, int amd_wave_size) {
+    switch (family) {
+        case GPU_FAMILY::ADRENO: return 64;
+        case GPU_FAMILY::INTEL:  return 32;
+        case GPU_FAMILY::AMD:    return amd_wave_size;
+        case GPU_FAMILY::UNKNOWN:
+        default:                 return -1;
+    }
+}
+
+// Wave width AMD_GPU_GEN implies, used when the runtime does not expose
+// CL_DEVICE_WAVEFRONT_WIDTH_AMD (e.g. Mesa). GCN is wave64, RDNA is wave32;
+// an unrecognised chip is assumed to be RDNA, the more common case today.
+static int amd_gpu_gen_wave_size(AMD_GPU_GEN gen) {
+    switch (gen) {
+        case AMD_GPU_GEN::POLARIS:
+            return 64;
+        case AMD_GPU_GEN::REMBRANDT:
+        case AMD_GPU_GEN::AMD_GEN_UNKNOWN:
+        default:
+            return 32;
+    }
+}
+
+// Adreno and AMD GCN execute 64-lane waves; Intel and AMD RDNA execute 32-lane
+// ones. Kernel variants and workgroup shapes are picked from the wave width, so
+// all wave64 families share the same choices.
+static bool is_wave64(GPU_FAMILY family, int wave_size) {
+    return gpu_family_wave_size(family, wave_size) == 64;
+}
+
+
+
+// Kernels recognise Adreno and Intel from their vendor subgroup extensions
+// (cl_qcom_reqd_sub_group_size / cl_intel_required_subgroup_size). AMD has no
+// equivalent extension, so its family is handed to the compiler from the host.
+// AMD shares Adreno's tuning constants but not its wave width -- GCN is wave64
+// and RDNA is wave32 -- so the detected width is passed as AMD_WAVE_SIZE and the
+// kernels use it for N_SIMDWIDTH. The required-subgroup-size attribute is not
+// shared either: there is none to use on AMD.
+static std::string gpu_family_compile_opts(GPU_FAMILY family, int wave_size) {
+    if (family != GPU_FAMILY::AMD) {
+        return "";
+    }
+    return " -D AMD_GPU=1 -D AMD_WAVE_SIZE=" + std::to_string(wave_size);
+}
+
+// Subgroup size to compile and dispatch for, or -1 for an unsupported family.
+static int gpu_family_subgroup_size(GPU_FAMILY family, int wave_size) {
+    return gpu_family_wave_size(family, wave_size);
+}
 
 enum ADRENO_CL_COMPILER_TYPE {
     E031,
@@ -313,6 +386,26 @@ static ADRENO_GPU_GEN get_adreno_gpu_gen(const char *device_name) {
     return ADRENO_GPU_GEN::ADRENO_UNKNOWN;
 }
 
+// Polaris identifies itself differently depending on the runtime: ROCm reports
+// the ISA ("gfx803"), the PAL/amdgpu-pro stack reports the ASIC codename
+// (Ellesmere / Baffin / Lexa) and Mesa appends the chip name to the marketing
+// name ("AMD Radeon RX 580 Series (radeonsi, polaris10, ...)"). Marketing names
+// are deliberately not matched -- "RX 570" is a prefix of the Navi "RX 5700".
+static AMD_GPU_GEN get_amd_gpu_gen(const char *device_name) {
+    if (strstr(device_name, "gfx803")    ||
+        strstr(device_name, "polaris")   || strstr(device_name, "Polaris") ||
+        strstr(device_name, "Ellesmere") || strstr(device_name, "ELLESMERE") ||
+        strstr(device_name, "Baffin")    || strstr(device_name, "BAFFIN") ||
+        strstr(device_name, "Lexa")      || strstr(device_name, "LEXA")) {
+        return AMD_GPU_GEN::POLARIS;
+    } else if (strstr(device_name, "rembrandt") ||
+               strstr(device_name, "Rembrandt") || strstr(device_name, "gfx1035")) {
+      return AMD_GPU_GEN::REMBRANDT;
+    }
+
+    return AMD_GPU_GEN::AMD_GEN_UNKNOWN;
+}
+
 static ggml_cl_compiler_version get_adreno_cl_compiler_version(const char *driver_version) {
     std::string driver_ver_str(driver_version);
     ADRENO_CL_COMPILER_TYPE type = ADRENO_CL_COMPILER_TYPE::E031;
@@ -467,8 +560,11 @@ struct ggml_backend_opencl_device_context {
 
     cl_context context = nullptr;
 
-    GPU_FAMILY     gpu_family = GPU_FAMILY::UNKNOWN;
-    ADRENO_GPU_GEN adreno_gen = ADRENO_GPU_GEN::ADRENO_UNKNOWN;
+    GPU_FAMILY gpu_family = GPU_FAMILY::UNKNOWN;
+    // Family-specific generation (ADRENO_GPU_GEN / AMD_GPU_GEN), cast on use.
+    int8_t gpu_gen = 0;
+    // Wave width the device executes, detected in ggml_opencl_is_device_supported.
+    int wave_size = 0;
 
     std::regex *opfilter = nullptr; // regex of ops to not claim
     std::string opfilter_str = ""; // regex string for opfilter
@@ -636,7 +732,10 @@ struct ggml_backend_opencl_context {
     std::string driver_version;
 
     GPU_FAMILY gpu_family;
-    ADRENO_GPU_GEN adreno_gen;
+    // Family-specific generation (ADRENO_GPU_GEN / AMD_GPU_GEN), cast on use.
+    int8_t gpu_gen = 0;
+    // Wave width the kernels are compiled and dispatched for.
+    int wave_size = 0;
 
     cl_int alignment;
     size_t global_mem_size;
@@ -677,7 +776,7 @@ struct ggml_backend_opencl_context {
 
     std::string kernel_compile_opts;  // cached for lazy-compiled kernels.
 
-    int adreno_wave_size;
+    int adreno_wave_size = 64;
 
     cl_bool non_uniform_workgroups;
     size_t  image_max_buffer_size;
@@ -1142,6 +1241,48 @@ struct ggml_backend_opencl_context {
         return workgroup_size;
     }
 
+    // Subgroup size the compiler actually picked for this kernel at the given
+    // local size. It is not always the device wave width: a wave64 AMD device
+    // still compiles some kernels wave32, in which case a wave-sized workgroup
+    // holds several subgroups. Kernels whose only reduction is sub_group_reduce_*
+    // are correct only with one subgroup per workgroup, so they must size their
+    // workgroup from this rather than from wave_size. Returns 0 when the runtime
+    // cannot answer (OpenCL < 2.1), leaving the caller to fall back.
+    size_t get_kernel_subgroup_size(cl_kernel kernel, size_t local_size) const {
+#if CL_TARGET_OPENCL_VERSION >= 210
+        size_t sgs = 0;
+        if (clGetKernelSubGroupInfo(kernel, device,
+                CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE,
+                sizeof(local_size), &local_size,
+                sizeof(sgs), &sgs, NULL) == CL_SUCCESS) {
+            return sgs;
+        }
+#else
+        GGML_UNUSED(kernel);
+        GGML_UNUSED(local_size);
+#endif
+        return 0;
+    }
+
+    // Non-uniform work-groups are mandatory in OpenCL 2.x but optional in 3.0, and a
+    // 3.0 device without them (Mesa rusticl, for instance) rejects a global size that
+    // is not a multiple of the local size. Return a null local size in that case so
+    // the driver picks the work-group shape -- the same fallback the individual ops
+    // spell out inline. Only safe for kernels that index purely by get_global_id();
+    // a kernel that reads get_group_id()/get_local_id() needs the requested shape and
+    // must round its global size up instead.
+    size_t * adjust_local_work_size(cl_uint work_dim, const size_t *global_work_size, size_t *local_work_size) const {
+        if (local_work_size == nullptr || non_uniform_workgroups) {
+            return local_work_size;
+        }
+        for (cl_uint i = 0; i < work_dim; i++) {
+            if (local_work_size[i] == 0 || global_work_size[i] % local_work_size[i] != 0) {
+                return nullptr;
+            }
+        }
+        return local_work_size;
+    }
+
     void enqueue_ndrange_kernel(cl_kernel kernel, cl_uint work_dim, size_t *global_work_size, size_t *local_work_size, const ggml_tensor * tensor) {
         // From the spec on clEnqueueNDRangeKernel:
         // If the device associated with command_queue is an OpenCL 2.1 or newer device,
@@ -1364,7 +1505,7 @@ static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev,
     return NULL;
 }
 
-static cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts) {
+static cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal = true, const char * tag = nullptr) {
     cl_context   ctx = backend_ctx->context;
     cl_device_id dev = backend_ctx->device;
 
@@ -1376,7 +1517,7 @@ static cl_program build_program_from_source(ggml_backend_opencl_context * backen
         return p_cached;
     }
 
-    cl_program p = build_program_from_source_ex(ctx, dev, program_buffer, compile_opts, /*fatal=*/true);
+    cl_program p = build_program_from_source_ex(ctx, dev, program_buffer, compile_opts, fatal, tag);
 
     // Best-effort save of the freshly-built binary (no-op if cache disabled).
     if (p != nullptr) {
@@ -1417,7 +1558,8 @@ static void load_cl_kernels_argsort(ggml_backend_opencl_context *backend_ctx) {
         std::string("CL") + std::to_string(backend_ctx->opencl_c_version.major) + "." + std::to_string(backend_ctx->opencl_c_version.minor);
     std::string compile_opts = std::string("-cl-std=") + opencl_c_std +
                                " -cl-mad-enable -cl-unsafe-math-optimizations"
-                               " -cl-finite-math-only -cl-fast-relaxed-math";
+                               " -cl-finite-math-only -cl-fast-relaxed-math" +
+                               gpu_family_compile_opts(backend_ctx->gpu_family, backend_ctx->wave_size);
 
     // argsort
     if (!backend_ctx->kernels_loaded_argsort) {
@@ -1453,6 +1595,13 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         return;
     }
 
+    // supports_op reaches this before the first buffer is allocated, so the on-disk
+    // program cache has to be set up here too or the whole load runs uncached.
+    if (!backend_ctx->program_cache_initialized) {
+        backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
+        backend_ctx->program_cache_initialized = true;
+    }
+
     cl_int err;
 
     // compiler options for general kernels
@@ -1460,7 +1609,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         std::string("CL") + std::to_string(backend_ctx->opencl_c_version.major) + "." + std::to_string(backend_ctx->opencl_c_version.minor);
     std::string compile_opts = std::string("-cl-std=") + opencl_c_std +
                                " -cl-mad-enable -cl-unsafe-math-optimizations"
-                               " -cl-finite-math-only -cl-fast-relaxed-math";
+                               " -cl-finite-math-only -cl-fast-relaxed-math" +
+                               gpu_family_compile_opts(backend_ctx->gpu_family, backend_ctx->wave_size);
 
     if (backend_ctx->adreno_use_large_buffer) {
         compile_opts += " -qcom-enable-large-buffer ";
@@ -2818,18 +2968,26 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("rope.cl");
 #endif
+        // rope is the only always-loaded program that needs sin()/cos(). A driver whose
+        // OpenCL C library cannot link them -- an unpatched libclc under Mesa rusticl, for
+        // one -- fails to build it. Decline GGML_OP_ROPE in that case so it runs on the CPU
+        // rather than aborting the process and taking the whole device with it.
         backend_ctx->program_rope =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts, /*fatal=*/false, "rope");
 
-        CL_CHECK((backend_ctx->kernel_rope_norm_f32   = clCreateKernel(backend_ctx->program_rope, "kernel_rope_norm_f32", &err), err));
-        CL_CHECK((backend_ctx->kernel_rope_norm_f16   = clCreateKernel(backend_ctx->program_rope, "kernel_rope_norm_f16", &err), err));
-        CL_CHECK((backend_ctx->kernel_rope_neox_f32   = clCreateKernel(backend_ctx->program_rope, "kernel_rope_neox_f32", &err), err));
-        CL_CHECK((backend_ctx->kernel_rope_neox_f16   = clCreateKernel(backend_ctx->program_rope, "kernel_rope_neox_f16", &err), err));
-        CL_CHECK((backend_ctx->kernel_rope_multi_f32  = clCreateKernel(backend_ctx->program_rope, "kernel_rope_multi_f32", &err), err));
-        CL_CHECK((backend_ctx->kernel_rope_multi_f16  = clCreateKernel(backend_ctx->program_rope, "kernel_rope_multi_f16", &err), err));
-        CL_CHECK((backend_ctx->kernel_rope_vision_f32 = clCreateKernel(backend_ctx->program_rope, "kernel_rope_vision_f32", &err), err));
-        CL_CHECK((backend_ctx->kernel_rope_vision_f16 = clCreateKernel(backend_ctx->program_rope, "kernel_rope_vision_f16", &err), err));
-        GGML_LOG_CONT(".");
+        if (backend_ctx->program_rope) {
+            CL_CHECK((backend_ctx->kernel_rope_norm_f32   = clCreateKernel(backend_ctx->program_rope, "kernel_rope_norm_f32", &err), err));
+            CL_CHECK((backend_ctx->kernel_rope_norm_f16   = clCreateKernel(backend_ctx->program_rope, "kernel_rope_norm_f16", &err), err));
+            CL_CHECK((backend_ctx->kernel_rope_neox_f32   = clCreateKernel(backend_ctx->program_rope, "kernel_rope_neox_f32", &err), err));
+            CL_CHECK((backend_ctx->kernel_rope_neox_f16   = clCreateKernel(backend_ctx->program_rope, "kernel_rope_neox_f16", &err), err));
+            CL_CHECK((backend_ctx->kernel_rope_multi_f32  = clCreateKernel(backend_ctx->program_rope, "kernel_rope_multi_f32", &err), err));
+            CL_CHECK((backend_ctx->kernel_rope_multi_f16  = clCreateKernel(backend_ctx->program_rope, "kernel_rope_multi_f16", &err), err));
+            CL_CHECK((backend_ctx->kernel_rope_vision_f32 = clCreateKernel(backend_ctx->program_rope, "kernel_rope_vision_f32", &err), err));
+            CL_CHECK((backend_ctx->kernel_rope_vision_f16 = clCreateKernel(backend_ctx->program_rope, "kernel_rope_vision_f16", &err), err));
+            GGML_LOG_CONT(".");
+        } else {
+            GGML_LOG_WARN("ggml_opencl: rope kernels failed to build, ROPE will run on the CPU\n");
+        }
     }
 
     // scale
@@ -3360,10 +3518,15 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         const std::string kernel_src = read_file("tsembd.cl");
 #endif
         if (!kernel_src.empty()) {
+            // also needs sin()/cos(); see the rope program above.
             backend_ctx->program_tsembd =
-                build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
-            CL_CHECK((backend_ctx->kernel_timestep_embedding = clCreateKernel(backend_ctx->program_tsembd, "kernel_timestep_embedding", &err), err));
-            GGML_LOG_CONT(".");
+                build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts, /*fatal=*/false, "timestep_embedding");
+            if (backend_ctx->program_tsembd) {
+                CL_CHECK((backend_ctx->kernel_timestep_embedding = clCreateKernel(backend_ctx->program_tsembd, "kernel_timestep_embedding", &err), err));
+                GGML_LOG_CONT(".");
+            } else {
+                GGML_LOG_WARN("ggml_opencl: timestep_embedding kernel failed to build, this op will run on the CPU\n");
+            }
         } else {
             GGML_LOG_WARN("ggml_opencl: timestep_embedding kernel source not found or empty. This op will not be available.\n");
             backend_ctx->program_tsembd = nullptr;
@@ -3486,9 +3649,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
     #endif
 
         const int gdn_sizes[4] = { 16, 32, 64, 128 };
-        const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 : -1;
+        const int sg_size = gpu_family_subgroup_size(backend_ctx->gpu_family, backend_ctx->wave_size);
         if (sg_size < 0) {
-            GGML_LOG_ERROR("Unsupported GPU Family: only Adreno and Intel are supported.\n");
+            GGML_LOG_ERROR("Unsupported GPU Family: only Adreno, AMD and Intel are supported.\n");
             exit(1);
         }
 
@@ -4152,7 +4315,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         // Per-device dp4a dense tile. The X2-tuned TILESIZE_N=32 over-occupies LDS on
         // X1 (1152 B/WG -> few resident WGs); TILESIZE_N=8 (288 B) lifts occupancy on
         // X1, byte-identical. X2E keeps 32. Env override wins.
-        int q4k_dp4a_ts = (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E) ? 8 : 32;
+        int q4k_dp4a_ts = (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X1E) ? 8 : 32;
         if (const char * e = getenv("GGML_OPENCL_Q4K_DP4A_TS")) { q4k_dp4a_ts = atoi(e); }
         std::string dp4a_opts = compile_opts + " -DTILESIZE_N=" + std::to_string(q4k_dp4a_ts);
         cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), dp4a_opts);
@@ -5210,7 +5373,7 @@ static std::string ggml_opencl_fa_compile_opts(ggml_backend_opencl_context * bac
     }
     // X1E drops the explicit sub-group size pin on the c8 kernels, compiler
     // routes the fp16-heavy kernel to a slow variant with explicit subgroup size
-    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E) {
+    if (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X1E) {
         opts += " -D FA_C8_NO_SG_PIN";
     }
     // Transposed K tile in local memory: the KV rows the QK loop walks together become
@@ -5517,8 +5680,8 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
     // +28-30% DK128-GQA4 decode win there (X1-85, kv 4096/8192), neutral on
     // DK64 / GQA1 / quant-KV.
     const int fa_cl_c_gqa4 = fa_cl_c_env ? fa_cl_c_env
-        : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
-           backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E ? 16 : 0);
+        : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E ||
+           static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X1E ? 16 : 0);
     const std::string opts_cl_c_gqa4 = fa_cl_c_gqa4
         ? " -D FA_CL_C=" + std::to_string(fa_cl_c_gqa4) : std::string();
     const std::string fa_cl_c_g8_val = std::to_string(fa_cl_c_gqa4 ? fa_cl_c_gqa4 * 2 : 16);
@@ -6284,6 +6447,24 @@ static void ggml_opencl_print_backend_info(ggml_backend_opencl_device_context * 
 
     GGML_LOG_INFO("ggml_opencl: OpenCL driver: %s\n",
         backend_ctx->driver_version.c_str());
+    if (backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+      std::string gen_code = "unknown";
+      switch (static_cast<AMD_GPU_GEN>(backend_ctx->gpu_gen)) {
+        case AMD_GPU_GEN::POLARIS:
+          gen_code = "Polaris (GCN4)";
+          break;
+        case AMD_GPU_GEN::REMBRANDT:
+          gen_code = "Rembrandt";
+          break;
+        case AMD_GPU_GEN::AMD_GEN_UNKNOWN:
+        default:
+          break;
+      }
+
+      GGML_LOG_INFO("ggml_opencl: AMD GPU generation: %s\n",
+                    gen_code.c_str());
+    }
+    GGML_LOG_INFO("ggml_opencl: wave size: %d\n", backend_ctx->wave_size);
     GGML_LOG_INFO("ggml_opencl: vector subgroup broadcast support: %s\n",
         backend_ctx->has_vector_subgroup_broadcast ? "true" : "false");
     GGML_LOG_INFO("ggml_opencl: subgroup shuffle support: %s\n",
@@ -6357,12 +6538,26 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
         dev_ctx->gpu_family = GPU_FAMILY::ADRENO;
 
         // Usually device version contains the detailed device name
-        dev_ctx->adreno_gen = get_adreno_gpu_gen(dev_ctx->device_version.c_str());
-        if (dev_ctx->adreno_gen == ADRENO_GPU_GEN::ADRENO_UNKNOWN) {
-            dev_ctx->adreno_gen = get_adreno_gpu_gen(dev_ctx->device_name.c_str());
+        ADRENO_GPU_GEN adreno_gen = get_adreno_gpu_gen(dev_ctx->device_version.c_str());
+        if (adreno_gen == ADRENO_GPU_GEN::ADRENO_UNKNOWN) {
+            adreno_gen = get_adreno_gpu_gen(dev_ctx->device_name.c_str());
         }
+        dev_ctx->gpu_gen = static_cast<int8_t>(adreno_gen);
     } else if (strstr(dev_ctx->device_name.c_str(), "Intel")) {
         dev_ctx->gpu_family = GPU_FAMILY::INTEL;
+    } else if (strstr(dev_ctx->device_name.c_str(), "AMD") ||
+               strstr(dev_ctx->device_name.c_str(), "Radeon") ||
+               strstr(dev_ctx->device_name.c_str(), "gfx") ||
+               strstr(dev_ctx->platform_name.c_str(), "AMD")) {
+        dev_ctx->gpu_family = GPU_FAMILY::AMD;
+
+        // ROCm puts the ISA in the device name, the other stacks tend to put
+        // the chip name in either the name or the version string.
+        AMD_GPU_GEN amd_gen = get_amd_gpu_gen(dev_ctx->device_name.c_str());
+        if (amd_gen == AMD_GPU_GEN::AMD_GEN_UNKNOWN) {
+            amd_gen = get_amd_gpu_gen(dev_ctx->device_version.c_str());
+        }
+        dev_ctx->gpu_gen = static_cast<int8_t>(amd_gen);
     } else {
         GGML_LOG_WARN("ggml_opencl: unsupported GPU '%s'.\n", dev_ctx->device_name.c_str());
         dev_ctx->gpu_family = GPU_FAMILY::UNKNOWN;
@@ -6400,13 +6595,61 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
         return false;
     }
 
-    // If OpenCL 3.0 is supported, then check for cl_khr_subgroups, which becomes
-    // optional in OpenCL 3.0 (cl_khr_subgroup is mandatory in OpenCL 2.x)
+    // Kernel shapes are picked from the wave width, so it has to be known before
+    // anything is compiled. GCN (Polaris) is wave64 and RDNA can be either, so
+    // the width is detected rather than required to be 64.
+    //
+    // This is only the *device* default. It is not necessarily the width any
+    // given kernel is compiled at: RDNA runs both, and Mesa/ACO picks per kernel
+    // based on register pressure. Dispatch sites that care must therefore ask
+    // the runtime for the width of the specific kernel they are launching (see
+    // get_kernel_subgroup_size) rather than relying on this value.
+    if (dev_ctx->gpu_family == GPU_FAMILY::AMD) {
+        cl_uint wavefront_width = 0;
+
+        if (strstr(ext_buffer, "cl_amd_device_attribute_query") != NULL &&
+            clGetDeviceInfo(dev_ctx->device, CL_DEVICE_WAVEFRONT_WIDTH_AMD,
+                            sizeof(wavefront_width), &wavefront_width, NULL) != CL_SUCCESS) {
+            wavefront_width = 0;
+        }
+
+        if (wavefront_width == 0) {
+            wavefront_width = (cl_uint) amd_gpu_gen_wave_size(
+                static_cast<AMD_GPU_GEN>(dev_ctx->gpu_gen));
+        }
+
+        // Only 32 and 64 have matching kernel tunings; anything else would be
+        // dispatched with the wrong workgroup shapes.
+        if (wavefront_width != 32 && wavefront_width != 64) {
+            GGML_LOG_WARN("ggml_opencl: AMD GPU '%s' has an unsupported wavefront width %u "
+                "(only 32 and 64 are supported)\n", dev_ctx->device_name.c_str(), wavefront_width);
+            return false;
+        }
+
+        dev_ctx->wave_size = (int) wavefront_width;
+    } else {
+        dev_ctx->wave_size = gpu_family_wave_size(dev_ctx->gpu_family, 0);
+    }
+
+    // If OpenCL 3.0 is supported, then check for subgroups, which become optional
+    // in OpenCL 3.0 (cl_khr_subgroup is mandatory in OpenCL 2.x). A 3.0 runtime may
+    // advertise them either through the 2.x extension string or -- as Mesa rusticl
+    // does on Polaris -- only as the core __opencl_c_subgroups feature, in which case
+    // CL_DEVICE_MAX_NUM_SUB_GROUPS is the query that reports them.
     if (opencl_c_version.major == 3 && strstr(ext_buffer, "cl_khr_subgroups") == NULL &&
         strstr(ext_buffer, "cl_intel_subgroups") == NULL) {
-        GGML_LOG_WARN("ggml_opencl: device does not support subgroups (cl_khr_subgroups or cl_intel_subgroups) "
-            "(note that subgroups is an optional feature in OpenCL 3.0)\n");
-        return false;
+        cl_uint max_num_subgroups = 0;
+#if CL_TARGET_OPENCL_VERSION >= 210
+        if (clGetDeviceInfo(dev_ctx->device, CL_DEVICE_MAX_NUM_SUB_GROUPS,
+                            sizeof(max_num_subgroups), &max_num_subgroups, NULL) != CL_SUCCESS) {
+            max_num_subgroups = 0;
+        }
+#endif
+        if (max_num_subgroups == 0) {
+            GGML_LOG_WARN("ggml_opencl: device does not support subgroups (cl_khr_subgroups or cl_intel_subgroups) "
+                "(note that subgroups is an optional feature in OpenCL 3.0)\n");
+            return false;
+        }
     }
 
     clGetDeviceInfo(dev_ctx->device, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(size_t), &dev_ctx->global_mem_size, NULL);
@@ -6444,12 +6687,14 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     backend_ctx->ref_count  = 0;
 
     backend_ctx->gpu_family = dev_ctx->gpu_family;
-    backend_ctx->adreno_gen = dev_ctx->adreno_gen;
-    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {
-        ggml_cl_init_fa_dims_table();
+    backend_ctx->gpu_gen    = dev_ctx->gpu_gen;
+    backend_ctx->wave_size  = dev_ctx->wave_size;
 
-        // Use wave size of 64 for all Adreno GPUs.
-        backend_ctx->adreno_wave_size = 64;
+    // Wave size is 64 on all Adreno GPUs and on AMD GCN (Polaris included), 32 on
+    // Intel and on AMD RDNA.
+    backend_ctx->adreno_wave_size = backend_ctx->wave_size;
+    if (is_wave64(backend_ctx->gpu_family, backend_ctx->wave_size)) {
+        ggml_cl_init_fa_dims_table();
     }
 
     // Populate backend device name
@@ -6482,8 +6727,11 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // (Adreno 740) and is fixed by E031.45 (Adreno 619). Gate on the compiler so parts
     // that do not need the workarounds do not pay for them. The explicit type check is
     // required: newer_than_or_same() is false for every non-E031 compiler, so negating it
-    // alone would enable the workarounds on E17/DX.
+    // alone would enable the workarounds on E17/DX. The family check is required for the
+    // same reason: a driver string with no compiler marker at all (any non-Adreno device)
+    // parses to the default E031 with version -1, which would otherwise read as "old".
     backend_ctx->q6_k_flat_old_compiler =
+        backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
         backend_ctx->adreno_cl_compiler_version.type == E031 &&
         !backend_ctx->adreno_cl_compiler_version.newer_than_or_same(E031, 45, 0, 0);
 
@@ -8335,9 +8583,9 @@ inline bool use_adreno_moe_kernels(const ggml_backend_opencl_context *backend_ct
     // So, exclude A6x and A7x from using Adreno MoE kernels for now.
     // The quants that have a general mul_mat_id kernel fallback to the general version; the
     // rest fallback to CPU.
-    if (backend_ctx && (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X ||
-                        backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X ||
-                        backend_ctx->adreno_gen == ADRENO_GPU_GEN::ADRENO_UNKNOWN)) {
+    if (backend_ctx && (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::A6X ||
+                        static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::A7X ||
+                        static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::ADRENO_UNKNOWN)) {
         return false;
     }
 
@@ -8533,7 +8781,7 @@ static inline bool use_flat_gemv_for_large_m_q6_K(const ggml_backend_opencl_cont
     // which weights ne0 >= 2048 already routes there.
     // The size escape is not taken on the A7X since its compiler miscompiles the flat K-quant GEMV
     return tensor->ne[1] >= 32768
-        && (tensor->ne[0] >= 2048 || (backend_ctx->adreno_gen != ADRENO_GPU_GEN::A7X && ggml_nbytes(tensor) >= (256ull << 20)))
+        && (tensor->ne[0] >= 2048 || (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) != ADRENO_GPU_GEN::A7X && ggml_nbytes(tensor) >= (256ull << 20)))
         && tensor->ne[2] == 1 && tensor->ne[3] == 1;
 }
 
@@ -8728,6 +8976,13 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                    (mode == GGML_SCALE_MODE_NEAREST || mode == GGML_SCALE_MODE_BILINEAR) && !antialias;
         }
         case GGML_OP_CONV_2D:
+            // The kernel walks dim 0 of both sources with a unit stride and only
+            // takes the dim 1..3 strides, so a channels-last (CWHN) input -- which
+            // reaches us permuted, with a non-unit stride on dim 0 -- would be read
+            // in the wrong order. Leave those to the CPU.
+            if (!ggml_is_contiguous(op->src[0]) || !ggml_is_contiguous(op->src[1])) {
+                return false;
+            }
             return (op->src[0]->type == GGML_TYPE_F16 && op->src[1]->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F16) ||
                    (op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) ||
                    (op->src[0]->type == GGML_TYPE_F16 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32);
@@ -8768,7 +9023,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                         ggml_type_size(t) == 4 || ggml_type_size(t) == 8);
             }
         case GGML_OP_TIMESTEP_EMBEDDING:
-            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+            load_cl_kernels(backend_ctx);
+            return backend_ctx->kernel_timestep_embedding != nullptr &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
         case GGML_OP_GROUP_NORM:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_MUL_MAT:
@@ -8797,7 +9054,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 static const char * a7x_lmhead_env = getenv("GGML_OPENCL_A7X_LMHEAD_CPU");
                 static const bool   a7x_lmhead_cpu = (a7x_lmhead_env == nullptr || a7x_lmhead_env[0] != '0');
                 if (a7x_lmhead_cpu &&
-                    backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
+                    static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::A7X &&
                     (op->src[0]->type == GGML_TYPE_Q4_K || op->src[0]->type == GGML_TYPE_Q5_K ||
                      op->src[0]->type == GGML_TYPE_Q6_K) &&
                     op->src[0]->ne[1] >= 32768) {   // vocab-scale weight; no FFN/attn weight is this tall
@@ -8865,6 +9122,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_DIAG_MASK_INF:
             return op->ne[3] == 1;
         case GGML_OP_ROPE: {
+            load_cl_kernels(backend_ctx);
+            if (backend_ctx->program_rope == nullptr) {
+                return false;
+            }
             const int mode = ((const int32_t *) op->op_params)[2];
             const bool is_mrope = mode & GGML_ROPE_TYPE_MROPE;
             const bool is_vision = mode == GGML_ROPE_TYPE_VISION;
@@ -8902,8 +9163,28 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             return cols <= max_workgroup_size && op->src[0]->type == GGML_TYPE_F32;
         }
         case GGML_OP_SUM_ROWS:
-        case GGML_OP_CUMSUM:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+        case GGML_OP_CUMSUM: {
+            if (op->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[0])) {
+                return false;
+            }
+
+            // Two-level block scan: one workgroup of nth threads scans nth blocks of
+            // nth elements, so a row wider than nth*nth cannot be covered. nth is the
+            // largest power of two this kernel can be dispatched with on this device,
+            // which is well below the 1024 of an Adreno on other GPUs. Decline the
+            // wider rows here so they run on the CPU instead of tripping the assert
+            // in ggml_cl_cumsum.
+            load_cl_kernels(backend_ctx);
+
+            const int max_workgroup_size = backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_cumsum_blk);
+            int nth = 1;
+            while (nth < op->src[0]->ne[0] && 2*nth <= max_workgroup_size) {
+                nth *= 2;
+            }
+
+            return op->src[0]->ne[0] <= (int64_t) nth*nth;
+        }
         case GGML_OP_MEAN:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_FLASH_ATTN_EXT: {
@@ -8960,7 +9241,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             // those (f16-KV / quant-KV) attention layers on the CPU backend.
             // Negative compiler carve-out, same idiom as the Intel DK=512 decline
             // below and the X1E driver-quirk guards.
-            if (backend_ctx && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
+            if (backend_ctx && static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::A7X &&
                 (is_f32_f16 || is_f32_q8_0 || is_f32_q4_0)) {
                 return false;
             }
@@ -8983,7 +9264,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             // Some compilers for A7x (Adreno 740, compiler E031.41) crashes when
             // building FA kernels with mixed or quant types (f32_f16, f32_q8_0, f32_q4_0)
             // Here we skip all A7x for these kernels to avoid crash
-            if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
+            if (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::A7X &&
                 (is_f32_f16 || is_f32_q8_0 || is_f32_q4_0)) {
                 return false;
             }
@@ -9660,7 +9941,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
@@ -9765,7 +10046,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[3] = {64, 2, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
@@ -9804,7 +10085,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
@@ -9919,7 +10200,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[3] = {64, 2, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
@@ -9957,7 +10238,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10045,7 +10326,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[3] = {64, 2, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10064,7 +10345,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             {
                 static const char * q5dp4a_env = getenv("GGML_OPENCL_Q5_MOE_DP4A");
                 const bool q5dp4a = q5dp4a_env ? (atoi(q5dp4a_env) != 0)
-                                               : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                               : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
                 if (q5dp4a && ne02 > 1 && (ne00 % 32 == 0)) {
                     size_t nb32 = (size_t)ne00 / 32;
                     size_t sc_elems = (size_t)ne02 * ne01 * nb32 * 2;
@@ -10080,7 +10361,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
                     size_t eg[3] = { (size_t)(((ne01 + 63) / 64) * 64), nb32, (size_t)ne02 };
                     size_t el[3] = { 64, 1, 1 };
                     cl_event evt;
-                    CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, el, 0, NULL, &evt));
+                    CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, backend_ctx->adjust_local_work_size(3, eg, el), 0, NULL, &evt));
                     CL_CHECK(clWaitForEvents(1, &evt));
                 }
             }
@@ -10101,7 +10382,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[] = {64, 1, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10133,7 +10414,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10217,7 +10498,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[3] = {64, 2, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10249,7 +10530,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[] = {64, 1, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10284,7 +10565,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10346,7 +10627,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[3] = {64, 2, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clReleaseMemObject(data_device));
             tensor->extra = extra;
@@ -10376,7 +10657,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[3] = {64, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10445,7 +10726,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10457,7 +10738,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         {
             static const char * q8dp4a_env = getenv("GGML_OPENCL_Q8_MOE_DP4A");
             const bool q8dp4a = q8dp4a_env ? (atoi(q8dp4a_env) != 0)
-                                           : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                           : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
             if (q8dp4a && tensor->ne[2] > 1 && (tensor->ne[0] % 32 == 0)) {
                 int ne00 = (int)tensor->ne[0];
                 int ne01 = (int)tensor->ne[1];
@@ -10474,7 +10755,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
                 size_t eg[3] = { (size_t)(((ne01 + 63) / 64) * 64), nb32, (size_t)ne02 };
                 size_t el[3] = { 64, 1, 1 };
                 cl_event evt;
-                CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, el, 0, NULL, &evt));
+                CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, backend_ctx->adjust_local_work_size(3, eg, el), 0, NULL, &evt));
                 CL_CHECK(clWaitForEvents(1, &evt));
             }
         }
@@ -10556,7 +10837,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10655,7 +10936,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[] = {64, 1, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10731,7 +11012,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10861,7 +11142,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[] = {64, 1, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
@@ -10880,7 +11161,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             {
                 static const char * q5kdp4a_env = getenv("GGML_OPENCL_Q5K_MOE_DP4A");
                 const bool q5kdp4a = q5kdp4a_env ? (atoi(q5kdp4a_env) != 0)
-                                                 : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                                 : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
                 if (q5kdp4a && ne02 > 1 && (ne00 % 256 == 0)) {
                     size_t nb32     = (size_t)ne00 / 32;
                     size_t sc_elems = (size_t)ne02 * ne01 * nb32 * 2;
@@ -10898,7 +11179,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
                     size_t eg[3] = { (size_t)(((ne01 + 63) / 64) * 64), (size_t)(ne00 / 256), (size_t)ne02 };
                     size_t el[3] = { 64, 1, 1 };
                     cl_event evt;
-                    CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, el, 0, NULL, &evt));
+                    CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, backend_ctx->adjust_local_work_size(3, eg, el), 0, NULL, &evt));
                     CL_CHECK(clWaitForEvents(1, &evt));
                 }
             }
@@ -10932,7 +11213,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
@@ -11035,7 +11316,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[] = {64, 1, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clReleaseMemObject(data_device));
 
@@ -11142,7 +11423,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {64, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
 
@@ -11205,7 +11486,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = { 64, 1, 1 };
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseMemObject(data_device));
         CL_CHECK(clReleaseEvent(evt));
@@ -11267,7 +11548,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[] = {1, 1, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
             return;
@@ -11287,7 +11568,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(queue, data_device, CL_TRUE, offset, size, data, 0, NULL, NULL));
         CL_CHECK(clReleaseMemObject(data_device));
@@ -11334,8 +11615,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[3] = {64, 2, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-                global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
@@ -11382,7 +11662,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_uchar), &mask_0F));
             CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_uchar), &mask_F0));
 
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, NULL));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, NULL));
             CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
             return;
         }
@@ -11400,8 +11680,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-            global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
@@ -11432,8 +11711,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[3] = {64, 2, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-                global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
@@ -11481,7 +11759,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_uchar), &mask_0F));
             CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_uchar), &mask_F0));
 
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, NULL));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, NULL));
             CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
             return;
         }
@@ -11500,8 +11778,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-            global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
@@ -11535,8 +11812,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[3] = {64, 2, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-                global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
@@ -11582,7 +11858,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_uchar), &mask_0F));
             CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_uchar), &mask_F0));
 
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, NULL));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, NULL));
             CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
             return;
         }
@@ -11603,8 +11879,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-            global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
@@ -11639,8 +11914,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[3] = {64, 2, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-                global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
@@ -11692,7 +11966,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_uchar), &mask_0F));
             CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_uchar), &mask_F0));
 
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, NULL));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, NULL));
             CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
             return;
         }
@@ -11713,8 +11987,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-            global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
@@ -11745,8 +12018,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[3] = {64, 2, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-                global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
@@ -11765,8 +12037,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-            global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
@@ -11810,8 +12081,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[3] = {64, 1, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-                global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
 
             CL_CHECK(clEnqueueReadBuffer(
@@ -11830,8 +12100,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-            global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
@@ -11883,7 +12152,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t global_work_size[] = {(size_t)n_blk, 1, 1};
             size_t local_work_size[] = {1, 1, 1};
 
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, NULL));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, NULL));
             CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
             return;
         }
@@ -11900,8 +12169,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-            global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
@@ -11990,8 +12258,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[] = {64, 1, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-                global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
@@ -12040,8 +12307,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t global_work_size[] = {(size_t)ggml_nelements(tensor)/ggml_blck_size(tensor->type), 1, 1};
             size_t local_work_size[] = {1, 1, 1};
 
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-                global_work_size, local_work_size, 0, NULL, NULL));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, NULL));
             CL_CHECK(clEnqueueReadBuffer(queue, data_device, CL_TRUE, offset,
                 size, data, 0, NULL, NULL));
             CL_CHECK(clReleaseMemObject(data_device));
@@ -12062,8 +12328,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-            global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
@@ -12104,8 +12369,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[] = {64, 1, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-                global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
@@ -12151,8 +12415,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t global_work_size[] = {(size_t)ggml_nelements(tensor)/ggml_blck_size(tensor->type), 1, 1};
             size_t local_work_size[] = {1, 1, 1};
 
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-                global_work_size, local_work_size, 0, NULL, NULL));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, NULL));
             CL_CHECK(clEnqueueReadBuffer(queue, data_device, CL_TRUE, offset,
                 size, data, 0, NULL, NULL));
             CL_CHECK(clReleaseMemObject(data_device));
@@ -12174,8 +12437,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-            global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
@@ -12268,8 +12530,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[] = {64, 1, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-                global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clEnqueueReadBuffer(
                 queue, data_device, CL_TRUE, offset,
@@ -12323,7 +12584,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
             size_t local_work_size[] = {1, 1, 1};
 
             cl_event evt;
-            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+            CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
             CL_CHECK(clWaitForEvents(1, &evt));
             CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
 
@@ -12349,8 +12610,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
-            global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clEnqueueReadBuffer(
             queue, data_device, CL_TRUE, offset,
@@ -12384,7 +12644,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         size_t local_work_size[] = { 64, 1, 1 };
 
         cl_event evt;
-        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
 
@@ -13229,12 +13489,7 @@ static void ggml_cl_set_rows(ggml_backend_t backend, const ggml_tensor * src0, c
         CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb3));
     }
 
-    int nth0 = 64;
-    if (backend_ctx->gpu_family == INTEL) {
-        nth0 = 32;
-    } else if (backend_ctx->gpu_family == ADRENO) {
-        nth0 = 64;
-    }
+    int nth0 = backend_ctx->wave_size;
 
     int max_workgroup_size = backend_ctx->get_kernel_workgroup_size(kernel);
     while (nth0 < nblk0 && nth0 < max_workgroup_size) {
@@ -13751,7 +14006,8 @@ static void ggml_cl_div(ggml_backend_t backend, const ggml_tensor * src0, const 
         size_t global_work_size[] = {(size_t)n, 1, 1};
         size_t local_work_size[] = {64, 1, 1};
 
-        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size,
+            backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), dst);
     } else {
         unsigned int nth = MIN(64, ne0);
         size_t global_work_size[] = {ne01*nth, (size_t)ne02, (size_t)ne03};
@@ -13872,7 +14128,8 @@ static void ggml_cl_sub(ggml_backend_t backend, const ggml_tensor * src0, const 
         size_t global_work_size[] = {(size_t)n, 1, 1};
         size_t local_work_size[] = {64, 1, 1};
 
-        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size,
+            backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), dst);
     } else {
         unsigned int nth = MIN(64, ne0);
         size_t global_work_size[] = {ne01*nth, (size_t)ne02, (size_t)ne03};
@@ -14238,7 +14495,8 @@ static void ggml_cl_gelu(ggml_backend_t backend, const ggml_tensor * src0, const
     size_t global_work_size[] = {(size_t)n, 1, 1};
     size_t local_work_size[] = {64, 1, 1};
 
-    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size,
+        backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), dst);
 }
 
 static void ggml_cl_gelu_erf(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -14276,7 +14534,8 @@ static void ggml_cl_gelu_erf(ggml_backend_t backend, const ggml_tensor * src0, c
     size_t global_work_size[] = {(size_t)n, 1, 1};
     size_t local_work_size[] = {64, 1, 1};
 
-    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size,
+        backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), dst);
 }
 
 static void ggml_cl_gelu_quick(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -14314,7 +14573,8 @@ static void ggml_cl_gelu_quick(ggml_backend_t backend, const ggml_tensor * src0,
     size_t global_work_size[] = {(size_t)n, 1, 1};
     size_t local_work_size[] = {64, 1, 1};
 
-    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size,
+        backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), dst);
 }
 
 static void ggml_cl_silu(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -14644,18 +14904,12 @@ static void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, c
     // depends on subgroup size.
     // Note, this requires OpenCL 2.1 and above
     // For now we use fixed subgroup size to simplify support for OpenCL 2.0.
-    size_t sgs;
     //CL_CHECK(clGetKernelSubGroupInfo(kernel, dev_ctx->device,
     //    CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE,
     //    sizeof(local_work_size), local_work_size,
     //    sizeof(size_t), &sgs, NULL));
-    if (backend_ctx->gpu_family == ADRENO) {
-        sgs = 64;
-    } else if (backend_ctx->gpu_family == INTEL) {
-        sgs = 32;
-    } else {
-        GGML_ASSERT(false && "Unsupported GPU");
-    }
+    const int sgs = gpu_family_subgroup_size(backend_ctx->gpu_family, backend_ctx->wave_size);
+    GGML_ASSERT(sgs > 0 && "Unsupported GPU");
 
     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),    &extra0->data_device));
     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong),  &offset0));
@@ -14735,14 +14989,8 @@ static void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * 
 
     GGML_ASSERT(ne00 % 4 == 0);
 
-    size_t sgs;
-    if (backend_ctx->gpu_family == ADRENO) {
-        sgs = 64;
-    } else if (backend_ctx->gpu_family == INTEL) {
-        sgs = 32;
-    } else {
-        GGML_ASSERT(false && "Unsupported GPU");
-    }
+    const int sgs = gpu_family_subgroup_size(backend_ctx->gpu_family, backend_ctx->wave_size);
+    GGML_ASSERT(sgs > 0 && "Unsupported GPU");
 
     cl_kernel kernel = backend_ctx->kernel_rms_norm_mul;
 
@@ -14817,10 +15065,8 @@ static void ggml_opencl_op_norm_fused(ggml_backend_t backend, ggml_tensor * norm
     const cl_ulong nb21 = src2->nb[1], nb22 = src2->nb[2], nb23 = src2->nb[3];
     const cl_ulong nbd1 = dst->nb[1], nbd2 = dst->nb[2], nbd3 = dst->nb[3];
 
-    size_t sgs;
-    if (backend_ctx->gpu_family == ADRENO) sgs = 64;
-    else if (backend_ctx->gpu_family == INTEL) sgs = 32;
-    else GGML_ASSERT(false && "Unsupported GPU");
+    const int sgs = gpu_family_subgroup_size(backend_ctx->gpu_family, backend_ctx->wave_size);
+    GGML_ASSERT(sgs > 0 && "Unsupported GPU");
 
     cl_kernel kernel = backend_ctx->kernel_norm_mul_add;
 
@@ -14902,6 +15148,14 @@ static void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor 
     int ne = ggml_nelements(src0);
     int group_size = ne / groups;
 
+    // The kernel reduces with sub_group_reduce_add only, so the workgroup must
+    // not span more than one subgroup or each subgroup would normalise by its
+    // own partial sums.
+    const size_t kernel_sgs = backend_ctx->get_kernel_subgroup_size(kernel, (size_t) max_workgroup_size);
+    if (kernel_sgs > 0) {
+        max_workgroup_size = MIN(max_workgroup_size, (int) kernel_sgs);
+    }
+
     size_t lws[] = { (size_t)MIN(max_workgroup_size, group_size) };
     size_t gws[] = { (size_t)groups * lws[0] };
 
@@ -14947,13 +15201,17 @@ static void ggml_cl_group_norm(ggml_backend_t backend, const ggml_tensor * src0,
 
     cl_kernel kernel = backend_ctx->kernel_group_norm;
 
-    size_t sgs = 64;
-    if (backend_ctx->gpu_family == ADRENO) {
-        sgs = 64;
-    } else if (backend_ctx->gpu_family == INTEL) {
-        sgs = 32;
-    } else {
-        GGML_ASSERT(false && "Unsupported GPU");
+    // One subgroup per workgroup: the kernel strides over the group by the local
+    // size but reduces with sub_group_reduce_add only, so a workgroup spanning
+    // several subgroups would reduce only a fraction of the group. Ask the
+    // runtime for the width it compiled this kernel at -- it is not always the
+    // device wave width -- and fall back to that width when it cannot say.
+    int sgs = gpu_family_subgroup_size(backend_ctx->gpu_family, backend_ctx->wave_size);
+    GGML_ASSERT(sgs > 0 && "Unsupported GPU");
+
+    const size_t kernel_sgs = backend_ctx->get_kernel_subgroup_size(kernel, (size_t) sgs);
+    if (kernel_sgs > 0) {
+        sgs = MIN(sgs, (int) kernel_sgs);
     }
 
     CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra0->data_device));
@@ -14992,14 +15250,8 @@ static void ggml_cl_l2_norm(ggml_backend_t backend, const ggml_tensor * src0, co
     GGML_TENSOR_LOCALS(int,      ne0, src0, ne);
     GGML_TENSOR_LOCALS(cl_ulong, nb0, src0, nb);
 
-    size_t sgs;
-    if (backend_ctx->gpu_family == ADRENO) {
-        sgs = 64;
-    } else if (backend_ctx->gpu_family == INTEL) {
-        sgs = 32;
-    } else {
-        GGML_ASSERT(false && "Unsupported GPU");
-    }
+    const int sgs = gpu_family_subgroup_size(backend_ctx->gpu_family, backend_ctx->wave_size);
+    GGML_ASSERT(sgs > 0 && "Unsupported GPU");
 
     cl_kernel kernel = backend_ctx->kernel_l2_norm_f32;
 
@@ -15819,12 +16071,11 @@ static void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_t
     size_t global_work_size[] = { gws0, (size_t)d_ne1, (size_t)d_ne2*d_ne3 };
     size_t local_work_size[]  = { lws0, 1, 1 };
 
-    size_t * local_work_size_ptr = local_work_size;
-    if (d_ne0 % lws0 != 0 && !backend_ctx->non_uniform_workgroups) {
-        local_work_size_ptr = nullptr;
-    }
-
-    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size_ptr, dst);
+    // gws0 is already rounded up to a multiple of lws0 and the kernel bounds-checks
+    // the tail, so the dispatch is uniform on every device. The work-group shape must
+    // be kept: kernel_pad derives i1/i2/i3 from get_group_id(), which only matches the
+    // tensor indices while the group is one row wide.
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
 
 static void ggml_cl_upscale(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst) {
@@ -17419,8 +17670,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
             if (e == NULL || e[0] == '\0') { return -1; }
             return (e[0] != '0') ? 1 : 0;
         }();
-        const bool c8_default_on = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
-                                   backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E;
+        const bool c8_default_on = static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E ||
+                                   static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X1E;
         const bool c8_f16_on = (c8_env_state >= 0) ? (c8_env_state == 1) : c8_default_on;
         // Quant-KV (q4_0/q8_0) GQA4 c8: default-on X2E + X1E
         const bool c8_quant_on = (c8_env_state >= 0) ? (c8_env_state == 1) : c8_default_on;
@@ -19812,7 +20063,7 @@ static void ggml_cl_mul_mat_iq4_nl_f32_adreno(ggml_backend_t backend, const ggml
         static const char * iq4nl_dense_dp4a_env = getenv("GGML_OPENCL_IQ4NL_DENSE_DP4A");
         bool iq4nl_dense_dp4a_on = iq4nl_dense_dp4a_env
             ? (atoi(iq4nl_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+            : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
         // dot prod has to be available
         iq4nl_dense_dp4a_on = backend_ctx->has_integer_dot && iq4nl_dense_dp4a_on;
 
@@ -20128,7 +20379,7 @@ static void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_t
             ? true
             : q8_dense_dp4a_env
             ? (atoi(q8_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && !q8_bin_loaded);
+            : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E && !q8_bin_loaded);
         // dot prod has to be available
         q8_dense_dp4a_on = backend_ctx->has_integer_dot && q8_dense_dp4a_on;
 
@@ -20856,7 +21107,7 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno(ggml_backend_t backend, const ggml_t
             ? true
             : q4k_dense_dp4a_env
             ? (atoi(q4k_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+            : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
 
         // dp4 has to be available
         q4k_dense_dp4a_on = backend_ctx->has_integer_dot && q4k_dense_dp4a_on;
@@ -20927,7 +21178,7 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno(ggml_backend_t backend, const ggml_t
             CL_CHECK(clSetKernelArg(dk, ai++, sizeof(cl_uchar), &mask_hi2));
             // Must match the compile-time TILESIZE_N chosen at program build (per-device,
             // X1E=8 else 32; env override). Same inputs -> same value.
-            int q4k_dp4a_ts = (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E) ? 8 : 32;
+            int q4k_dp4a_ts = (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X1E) ? 8 : 32;
             if (const char * e = getenv("GGML_OPENCL_Q4K_DP4A_TS")) q4k_dp4a_ts = atoi(e);
             size_t d_local[3]  = { 64, 1, 1 };
             size_t d_global[3] = { 64, (size_t)(M / 64), (size_t)CEIL_DIV(N, q4k_dp4a_ts) };
@@ -21251,7 +21502,7 @@ static void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_t
         static const char * q6k_dense_dp4a_env = getenv("GGML_OPENCL_Q6K_DENSE_DP4A");
                      bool   q6k_dense_dp4a_on  = (q6k_dense_dp4a_env != nullptr)
                                                    ? (atoi(q6k_dense_dp4a_env) != 0)
-                                                   : (backend_ctx->adreno_gen != ADRENO_GPU_GEN::X1E);
+                                                   : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) != ADRENO_GPU_GEN::X1E);
         // dot prod has to be available
         q6k_dense_dp4a_on = backend_ctx->has_integer_dot && q6k_dense_dp4a_on;
 
@@ -21585,7 +21836,7 @@ static void ggml_cl_mul_mat_q5_K_f32_adreno(ggml_backend_t backend, const ggml_t
         static const char * q5k_dense_dp4a_env = getenv("GGML_OPENCL_Q5K_DENSE_DP4A");
                      bool   q5k_dense_dp4a_on  = q5k_dense_dp4a_env
             ? (atoi(q5k_dense_dp4a_env) != 0)
-            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+            : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
         // dot prod has to be available
         q5k_dense_dp4a_on = backend_ctx->has_integer_dot && q5k_dense_dp4a_on;
 
@@ -23056,8 +23307,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                     nth1 = 1;
 
                     kernel = backend_ctx->kernel_mul_mat_q4_0_f32_1d_16x_flat;
-                } else if (backend_ctx->gpu_family == ADRENO) {
-                    nth0 = 64;
+                } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                    nth0 = backend_ctx->wave_size;
                     nth1 = 1;
 
                     kernel = backend_ctx->kernel_mul_mat_q4_0_f32_1d_8x_flat;
@@ -23117,8 +23369,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             if (backend_ctx->gpu_family == INTEL) {
                 nth0 = 32;
                 nth1 = 1;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
@@ -23154,8 +23407,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             if (backend_ctx->gpu_family == INTEL) {
                 nth0 = 32;
                 nth1 = 1;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
@@ -23326,8 +23580,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 2;
                 ndst = nth1*4;
             } else {
@@ -23360,8 +23615,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 2;
                 ndst = nth1*4;
             } else {
@@ -23402,8 +23658,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 
                 kernel = backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat;
                 ndst = 8;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
 
                 kernel = backend_ctx->kernel_mul_mat_q4_0_f32_8x_flat;
@@ -23438,8 +23695,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 
                 kernel = backend_ctx->kernel_mul_mat_q4_0_f32;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
 
                 kernel = backend_ctx->kernel_mul_mat_q4_0_f32_v;
@@ -23471,8 +23729,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
                 ndst = 4;
             } else {
@@ -23502,8 +23761,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
                 ndst = 4;
             } else {
@@ -23536,8 +23796,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
                 ndst = 4;
             } else {
@@ -23567,8 +23828,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
                 ndst = 4;
             } else {
@@ -23601,8 +23863,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
                 ndst = 4;
             } else {
@@ -23633,8 +23896,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
                 ndst = 4;
             } else {
@@ -23672,8 +23936,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 2;
                 ndst = nth1*4;
             } else {
@@ -23709,8 +23974,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 2;
                 ndst = nth1*4;
             } else {
@@ -23747,8 +24013,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 8;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
                 ndst = 8;
             } else {
@@ -23777,8 +24044,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
                 ndst = 4;
             } else {
@@ -23812,9 +24080,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             if (backend_ctx->gpu_family == INTEL) {
                 nth0 = 16;
                 nth1 = 1;
-                ndst = 16; // 8->16 rows per subgroup — matches N_DST in mul_mv_q4_k_f32_flat.cl (32 spills)
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+                ndst = 16;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 2;
                 ndst = 16;
             } else {
@@ -23849,8 +24118,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
                 ndst = 4;
             } else {
@@ -23886,9 +24156,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
             if (backend_ctx->gpu_family == INTEL) {
                 nth0 = 16;
                 nth1 = 1;
-                ndst = 8; // 4->8 rows per subgroup (2x activation reuse)
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+                ndst = 8;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 2;
                 ndst = 16;
             } else {
@@ -23924,8 +24195,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 1;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 1;
                 ndst = 4;
             } else {
@@ -23962,8 +24234,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 2;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 2;
                 ndst = 16;
             } else {
@@ -24000,8 +24273,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 2;
                 ndst = 1;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 2;
                 ndst = 1;
             } else {
@@ -24036,8 +24310,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 ndst = nth1*2;
 
                 q = extra0_mxfp4->q;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 2;
                 ndst = nth1*2;
 
@@ -24071,8 +24346,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                 nth0 = 16;
                 nth1 = 2;
                 ndst = nth1*2;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                nth0 = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                nth0 = backend_ctx->wave_size;
                 nth1 = 2;
                 ndst = nth1*2;
             } else {
@@ -24522,7 +24798,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     static const char * q4_0_moe_dp4a_env = getenv("GGML_OPENCL_Q4_0_MOE_DP4A");
                     bool use_moe_dp4a = q4_0_moe_dp4a_env
                         ? (atoi(q4_0_moe_dp4a_env) != 0)
-                        : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                        : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
                     // dot prod has to be available
                     use_moe_dp4a = backend_ctx->has_integer_dot && use_moe_dp4a;
                     // bin kernel takes precedence
@@ -24705,8 +24981,9 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 sgs  = 16;
                 nsg  = 1;
                 ndst = 8;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                sgs  = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                sgs  = backend_ctx->wave_size;
                 nsg  = 1;
                 ndst = 8;
             } else {
@@ -25021,7 +25298,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     {
                         static const char * q5mdp4a_env = getenv("GGML_OPENCL_Q5_MOE_DP4A");
                         const bool q5mdp4a_on = q5mdp4a_env ? (atoi(q5mdp4a_env) != 0)
-                                                            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                                            : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
                         const bool use_q5_moe_dp4a = q5mdp4a_on
                             && backend_ctx->kernel_gemm_moe_q8_1_dp4a_q50 != nullptr
                             && extra0_q5_0->scale != nullptr;
@@ -25366,7 +25643,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
             static const char * moe_gemm_q8_env = getenv("GGML_OPENCL_MOE_GEMM_Q8");
             const bool          moe_gemm_q8     = moe_gemm_q8_env
                 ? (atoi(moe_gemm_q8_env) != 0)
-                : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
             if (moe_gemm_q8 && use_adreno_moe_kernels(backend_ctx, src0) && ne12 > 1) {
                 cl_int status;
 
@@ -25404,7 +25681,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 {
                     static const char * q8mdp4a_env = getenv("GGML_OPENCL_Q8_MOE_DP4A");
                     const bool q8mdp4a_on = q8mdp4a_env ? (atoi(q8mdp4a_env) != 0)
-                                                        : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                                        : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
                     const bool use_q8_moe_dp4a = q8mdp4a_on
                         && backend_ctx->kernel_gemm_moe_q8_1_dp4a_q80 != nullptr
                         && extra0_q8_0->scale != nullptr;
@@ -25544,8 +25821,9 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 sgs  = 16;
                 nsg  = 2;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                sgs  = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                sgs  = backend_ctx->wave_size;
                 nsg  = 2;
                 ndst = 4;
             } else {
@@ -25580,8 +25858,9 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 sgs  = 16;
                 nsg  = 2;
                 ndst = 4;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                sgs  = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                sgs  = backend_ctx->wave_size;
                 nsg  = 2;
                 ndst = 4;
             } else {
@@ -25627,7 +25906,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     static const char * moe_decode_wimg_env = getenv("GGML_OPENCL_MOE_DECODE_WIMG");
                     const bool moe_decode_wimg_on = moe_decode_wimg_env
                         ? (atoi(moe_decode_wimg_env) != 0)
-                        : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                        : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
                     const bool use_moe_decode_wimg = moe_decode_wimg_on
                         && backend_ctx->kernel_gemv_moe_q4_k_f32_ns_wimg != nullptr
                         && extra0_q4_K->q_img != nullptr;
@@ -25705,7 +25984,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     static const char * q4k_moe_dp4a_env = getenv("GGML_OPENCL_Q4K_MOE_DP4A");
                     bool  use_moe_dp4a = (q4k_moe_dp4a_env != nullptr)
                                          ? (atoi(q4k_moe_dp4a_env) != 0)
-                                         : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E);
+                                         : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E || static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X1E);
                     // dot prod has to be available
                     use_moe_dp4a = backend_ctx->has_integer_dot && use_moe_dp4a;
                     // bin kernel takes precedence
@@ -25972,7 +26251,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     {
                         static const char * q5kmdp4a_env = getenv("GGML_OPENCL_Q5K_MOE_DP4A");
                         const bool q5kmdp4a_on = q5kmdp4a_env ? (atoi(q5kmdp4a_env) != 0)
-                                                              : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                                              : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
                         bool use_moe_dp4a = q5kmdp4a_on
                             && backend_ctx->kernel_gemm_moe_q8_1_dp4a_q5k != nullptr
                             && extra0_q5_K->scale != nullptr;
@@ -26214,8 +26493,8 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     static const char * q6k_moe_dp4a_env = getenv("GGML_OPENCL_Q6K_MOE_DP4A");
                                  bool   use_moe_dp4a = (q6k_moe_dp4a_env != nullptr)
                                                          ? (atoi(q6k_moe_dp4a_env) != 0)
-                                                         : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E
-                                                            || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E);
+                                                         : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E
+                                                            || static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X1E);
                     // dot prod has to be available
                     use_moe_dp4a = backend_ctx->has_integer_dot && use_moe_dp4a;
                     // bin kernel takes precedence
@@ -26473,7 +26752,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                     static const char * mxfp4_moe_dp4a_env = getenv("GGML_OPENCL_MXFP4_MOE_DP4A");
                     bool use_moe_dp4a = mxfp4_moe_dp4a_env
                         ? (atoi(mxfp4_moe_dp4a_env) != 0)
-                        : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                        : (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E);
                     // dot prod has to be available
                     use_moe_dp4a = backend_ctx->has_integer_dot && use_moe_dp4a;
                     // bin kernel takes precedence, dp4a bin kernel has higher priority than normal bin kernel
@@ -26662,8 +26941,9 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 ndst = 2;
 
                 q = extra0_mxfp4->q;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                sgs  = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                sgs  = backend_ctx->wave_size;
                 nsg  = 1;
                 ndst = 4;
 
@@ -26703,8 +26983,9 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
                 sgs  = 16;
                 nsg  = 2;
                 ndst = 2;
-            } else if (backend_ctx->gpu_family == ADRENO) {
-                sgs  = 64;
+            } else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+                sgs  = backend_ctx->wave_size;
                 nsg  = 2;
                 ndst = 2;
             } else {
@@ -27205,20 +27486,6 @@ static void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, c
 
     const bool use_f16 = (src1 && src1->type == GGML_TYPE_F16);
 
-    // Local size must be wave size. Each workgroup is a wave, working on a row,
-    // where a row corresponds to leading dimension.
-    int nth = MIN(32, ne00);
-
-    if (backend_ctx->gpu_family == INTEL) {
-        // This is the same as the initial value.
-        nth = MIN(32, ne00);
-    }
-    else if (backend_ctx->gpu_family == ADRENO) {
-        nth = 64;
-    } else {
-        GGML_ASSERT(false && "TODO: Unknown GPU");
-    }
-
     cl_kernel kernel;
 
     if (ne00%4 == 0) {
@@ -27233,6 +27500,34 @@ static void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, c
         } else {
             kernel = backend_ctx->kernel_soft_max;
         }
+    }
+
+    // Local size must be the subgroup size. Each workgroup is a single subgroup
+    // working on a row, where a row corresponds to the leading dimension: the
+    // kernel strides over the row by the local size but reduces with
+    // sub_group_reduce_*, so a workgroup spanning several subgroups would reduce
+    // only a fraction of the row.
+    //
+    // The subgroup size is a property of the compiled kernel, not of the device:
+    // a wave64 AMD device compiles these kernels wave32, so the wave width is the
+    // wrong thing to size the workgroup with. Ask the runtime, and fall back to
+    // the device wave width when it cannot say.
+    int nth = MIN(32, ne00);
+
+    if (backend_ctx->gpu_family == INTEL) {
+        // This is the same as the initial value.
+        nth = MIN(32, ne00);
+    }
+    else if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO ||
+                       backend_ctx->gpu_family == GPU_FAMILY::AMD) {
+        nth = backend_ctx->wave_size;
+    } else {
+        GGML_ASSERT(false && "TODO: Unknown GPU");
+    }
+
+    const size_t kernel_sgs = backend_ctx->get_kernel_subgroup_size(kernel, (size_t) nth);
+    if (kernel_sgs > 0) {
+        nth = MIN(nth, (int) kernel_sgs);
     }
 
     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
@@ -27521,7 +27816,8 @@ static void ggml_cl_solve_tri(ggml_backend_t backend, const ggml_tensor * src0, 
     size_t global_work_size[3]= { (size_t)k, (size_t)dst->ne[2], (size_t)dst->ne[3]};
     size_t local_work_size[] = {16, 4, 1};
 
-    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size,
+        backend_ctx->adjust_local_work_size(3, global_work_size, local_work_size), dst);
 }
 
 static void ggml_cl_im2col(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -28078,10 +28374,10 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(float),    &scale));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),    &K));
 
-    // Subgroup size is 64 for Adreno and 32 for Intel
-    const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 : -1;
+    // Subgroup size is 64 for Adreno and AMD GCN, 32 for Intel
+    const int sg_size = gpu_family_subgroup_size(backend_ctx->gpu_family, backend_ctx->wave_size);
     if (sg_size < 0) {
-        GGML_LOG_ERROR("Unsupported GPU Family: only Adreno and Intel are supported.\n");
+        GGML_LOG_ERROR("Unsupported GPU Family: only Adreno, AMD and Intel are supported.\n");
         exit(1);
     }
 

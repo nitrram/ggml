@@ -123,10 +123,26 @@ inline float block_q_6_K_dot_y_flat(
 #define N_DST 4
 #define N_SIMDGROUP 2
 #define N_SIMDWIDTH 16
-#elif defined (ADRENO_GPU)
+#elif defined (ADRENO_GPU) || defined (AMD_GPU)
 #define N_DST 16
 #define N_SIMDGROUP 2
+#ifdef AMD_GPU
+// AMD is wave64 on GCN and wave32 on RDNA; the host passes the detected width.
+#define N_SIMDWIDTH AMD_WAVE_SIZE
+#else
 #define N_SIMDWIDTH 64
+#endif
+
+#endif
+
+#ifdef AMD_GPU
+// Mesa/ACO chooses the wave width per kernel from register pressure, which can
+// disagree with the width this kernel was compiled for. Pinning the work-group
+// size forces the two to match; without it the kernel indexes with one width
+// while the hardware runs another.
+#define AMD_REQD_WG_SIZE __attribute__((reqd_work_group_size(N_SIMDWIDTH, N_SIMDGROUP, 1)))
+#else
+#define AMD_REQD_WG_SIZE
 #endif
 
 #define BLOCK_STRIDE (N_SIMDWIDTH/16) // number of blocks each subgroup processes
@@ -136,6 +152,7 @@ REQD_SUBGROUP_SIZE_16
 #elif defined (ADRENO_GPU)
 REQD_SUBGROUP_SIZE_64
 #endif
+AMD_REQD_WG_SIZE
 kernel void kernel_mul_mv_q6_K_f32_flat(
         global uchar * src0_ql,
         global uchar * src0_qh,
