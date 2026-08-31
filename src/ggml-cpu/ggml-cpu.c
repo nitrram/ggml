@@ -1300,17 +1300,87 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
+    /* rfdetr.cpp patch: merge per-broadcast llamafile_sgemm calls when src0
+     * is unbroadcasted along a dim and src1/dst pack that dim contiguously.
+     *
+     * Why: ggml's mul_mat broadcasts over ne12/ne13 by issuing one sgemm per
+     * (i12,i13) pair. For e.g. windowed attention (ne12=16 windows, ne11=101
+     * tokens) that's 16 sgemm calls of N=101 instead of one call of N=1616.
+     * Per-call overhead (ggml_barrier, chunk setup, kernel prelude) and poor
+     * thread utilization on small N strictly dominate the actual FMA work.
+     * Folding the 16 windows into a single N=1616 call gives 4-5x speedup on
+     * those shapes (see git log for measurements). */
     if (src1_cont) {
+        const size_t ts_src0 = ggml_type_size(src0->type);
+        const size_t ts_src1 = ggml_type_size(src1->type);
+        const size_t ts_dst  = ggml_type_size(dst->type);
+
+        /* dst must be row-contiguous along the dims we want to fold. */
+        const bool dst_pack_2 = (nb1 == ts_dst * ne0)  && (nb2 == nb1 * ne1);
+        const bool dst_pack_3 = dst_pack_2             && (nb3 == nb2 * ne2);
+
+        /* src1 must pack the dim we're folding. For src1_cont, nb12 =
+         * nb11*ne11 and nb13 = nb12*ne12, so:
+         *   - dim 2 always packs (stride = ne11 rows)
+         *   - dim 3 packs across BOTH 12 and 13 only if ne12==1 OR we fold
+         *     both 12 and 13 together. */
+        const bool src1_pack_2 = (nb12 == nb11 * ne11);
+
+        /* src0 must NOT change as we step through the dim, i.e. ne0X == 1
+         * (purely broadcasted), so all (i12, i13) read the same weight page. */
+        const bool src0_share_2 = (ne02 == 1);
+        const bool src0_share_3 = (ne03 == 1);
+
+        /* fold_2_3: collapse both ne12 and ne13 into a flat N. Requires src0
+         * to be broadcast on BOTH dims; src1 to be fully packed (it is, when
+         * src1_cont). */
+        const bool fold_2_3 = src0_share_2 && src0_share_3 && src1_pack_2 &&
+                              dst_pack_3 && (ne12 * ne13 > 1);
+
+        /* fold_2: per-i13 sgemm collapsing ne12 into N. Used when ne03 > 1
+         * but ne02 == 1. */
+        const bool fold_2_only = !fold_2_3 && src0_share_2 && src1_pack_2 &&
+                                 dst_pack_2 && ne12 > 1;
+
+        if (fold_2_3) {
+            /* Single sgemm: collapse both broadcast dims into a flat N. */
+            if (!llamafile_sgemm(params,
+                                 ne01, ne11 * ne12 * ne13, ne00/ggml_blck_size(src0->type),
+                                 (const char *)src0->data,
+                                 nb01/ts_src0,
+                                 (const char *)src1->data,
+                                 nb11/ts_src1,
+                                 (char *)dst->data,
+                                 nb1/ts_dst,
+                                 src0->type, src1->type, dst->type))
+                goto UseGgmlGemm1;
+            return;
+        }
+        if (fold_2_only) {
+            for (int64_t i13 = 0; i13 < ne13; i13++)
+                if (!llamafile_sgemm(params,
+                                     ne01, ne11 * ne12, ne00/ggml_blck_size(src0->type),
+                                     (const char *)src0->data + i13/r3*nb03,
+                                     nb01/ts_src0,
+                                     (const char *)src1->data + i13*nb13,
+                                     nb11/ts_src1,
+                                     (char *)dst->data + i13*nb3,
+                                     nb1/ts_dst,
+                                     src0->type, src1->type, dst->type))
+                    goto UseGgmlGemm1;
+            return;
+        }
+
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
                                      ne01, ne11, ne00/ggml_blck_size(src0->type),
                                      (const char *)src0->data + i12/r2*nb02 + i13/r3*nb03,
-                                     nb01/ggml_type_size(src0->type),
+                                     nb01/ts_src0,
                                      (const char *)src1->data + i12*nb12 + i13*nb13,
-                                     nb11/ggml_type_size(src1->type),
+                                     nb11/ts_src1,
                                      (char *)dst->data + i12*nb2 + i13*nb3,
-                                     nb1/ggml_type_size(dst->type),
+                                     nb1/ts_dst,
                                      src0->type,
                                      src1->type,
                                      dst->type))
@@ -1375,17 +1445,65 @@ UseGgmlGemm1:;
     if (src1->type != vec_dot_type) {
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+        const size_t ts_src0 = ggml_type_size(src0->type);
+        const size_t ts_vdt  = ggml_type_size(vec_dot_type);
+        const size_t ts_dst  = ggml_type_size(dst->type);
+
+        /* Same broadcast-fold as the F32 path above. wdata layout from
+         * the from_float loop iterates (i13, i12, i11) outer→inner, so the
+         * memory order is i13-outermost: offset(i12, i13) =
+         *   (i12*ne11 + i13*ne12*ne11)*row_size
+         * Stride between consecutive i12 (i13 fixed): ne11*row_size  -> packs dim 2
+         * Stride between consecutive i13 (i12 fixed): ne12*ne11*row_size -> NOT packed
+         *   (those rows are interleaved with other heads). fold_3 is therefore
+         *   only safe in the no-wdata path above. */
+        const bool dst_pack_2  = (nb1 == ts_dst * ne0)  && (nb2 == nb1 * ne1);
+        const bool dst_pack_3  = dst_pack_2             && (nb3 == nb2 * ne2);
+        const bool src0_share_2 = (ne02 == 1);
+        const bool src0_share_3 = (ne03 == 1);
+
+        const bool fold_2_3 = src0_share_2 && src0_share_3 && dst_pack_3 &&
+                              (ne12 * ne13 > 1);
+        const bool fold_2   = src0_share_2 && dst_pack_2 && ne12 > 1;
+
+        if (fold_2_3) {
+            if (!llamafile_sgemm(params,
+                                 ne01, ne11 * ne12 * ne13, ne00/ggml_blck_size(src0->type),
+                                 (const char *)src0->data,
+                                 nb01/ts_src0,
+                                 (const char *)wdata,
+                                 row_size/ts_vdt,
+                                 (char *)dst->data,
+                                 nb1/ts_dst,
+                                 src0->type, vec_dot_type, dst->type))
+                goto UseGgmlGemm2;
+            return;
+        }
+        if (fold_2) {
+            for (int64_t i13 = 0; i13 < ne13; i13++)
+                if (!llamafile_sgemm(params,
+                                     ne01, ne11 * ne12, ne00/ggml_blck_size(src0->type),
+                                     (const char *)src0->data + i13/r3*nb03,
+                                     nb01/ts_src0,
+                                     (const char *)wdata + i13*ne12*ne11*row_size,
+                                     row_size/ts_vdt,
+                                     (char *)dst->data + i13*nb3,
+                                     nb1/ts_dst,
+                                     src0->type, vec_dot_type, dst->type))
+                    goto UseGgmlGemm2;
+            return;
+        }
 
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
                                      ne01, ne11, ne00/ggml_blck_size(src0->type),
                                      (const char *)src0->data + i12/r2*nb02 + i13/r3*nb03,
-                                     nb01/ggml_type_size(src0->type),
+                                     nb01/ts_src0,
                                      (const char *)wdata + (i12*ne11 + i13*ne12*ne11)*row_size,
-                                     row_size/ggml_type_size(vec_dot_type),
+                                     row_size/ts_vdt,
                                      (char *)dst->data + i12*nb2 + i13*nb3,
-                                     nb1/ggml_type_size(dst->type),
+                                     nb1/ts_dst,
                                      src0->type,
                                      vec_dot_type,
                                      dst->type))

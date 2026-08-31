@@ -412,8 +412,12 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         case GGML_OP_CONV_2D_DW:
             {
                 n_fuse = ggml_metal_op_conv_2d_dw(ctx, idx);
+            } break;              
+        case GGML_OP_CONV_2D_DW_F32_F32:
+            {
+                n_fuse = ggml_metal_op_conv_2d_dw(ctx, idx);
             } break;
-        case GGML_OP_CONV_TRANSPOSE_1D:
+         case GGML_OP_CONV_TRANSPOSE_1D:
             {
                 n_fuse = ggml_metal_op_conv_transpose_1d(ctx, idx);
             } break;
@@ -4885,6 +4889,13 @@ int ggml_metal_op_pad(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
+    // Leading pads per dim (op_params even indices); trailing pads are implied
+    // by the dst ne[] and need no explicit value here.
+    const int32_t lp0 = ((const int32_t *) op->op_params)[0];
+    const int32_t lp1 = ((const int32_t *) op->op_params)[2];
+    const int32_t lp2 = ((const int32_t *) op->op_params)[4];
+    const int32_t lp3 = ((const int32_t *) op->op_params)[6];
+
     ggml_metal_kargs_pad args = {
         /*.ne00 =*/ ne00,
         /*.ne01 =*/ ne01,
@@ -4901,7 +4912,11 @@ int ggml_metal_op_pad(ggml_metal_op_t ctx, int idx) {
         /*.nb0  =*/ nb0,
         /*.nb1  =*/ nb1,
         /*.nb2  =*/ nb2,
-        /*.nb3  =*/ nb3
+        /*.nb3  =*/ nb3,
+        /*.lp0  =*/ lp0,
+        /*.lp1  =*/ lp1,
+        /*.lp2  =*/ lp2,
+        /*.lp3  =*/ lp3,
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_pad(lib, op);
