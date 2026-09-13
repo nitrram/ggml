@@ -8621,8 +8621,8 @@ inline bool use_adreno_moe_kernels(const ggml_backend_opencl_context *backend_ct
 // order bias. A7X regresses hard on this layout and stays off.
 // GGML_OPENCL_{Q4K,Q6K}_GEMV_TILED forces either way (=0 off, any other value on).
 inline bool tiled_gemv_default_on(const ggml_backend_opencl_context *backend_ctx) {
-    return backend_ctx && (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
-                           backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X);
+    return backend_ctx && (static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::X2E ||
+                           static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::A8X);
 }
 
 // Tiled-wide q6_K GEMV (default OFF; GGML_OPENCL_Q6K_GEMV_TILED forces either
@@ -22669,7 +22669,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
         ne00 % 16 == 0 &&
         ne11 > 1 &&
         !(a7x_f32lm_bypass && src0t == GGML_TYPE_F32 && ne11 > 8 &&
-          backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X)) {
+          static_cast<ADRENO_GPU_GEN>(backend_ctx->gpu_gen) == ADRENO_GPU_GEN::A7X)) {
         switch(src0t) {
             case GGML_TYPE_F32: {
                 // Small-N f32 GEMV for the spec/MTP verify batch: the tiled GEMM
