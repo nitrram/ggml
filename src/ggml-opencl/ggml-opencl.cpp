@@ -776,6 +776,11 @@ struct ggml_backend_opencl_context {
 
     std::string kernel_compile_opts;  // cached for lazy-compiled kernels.
 
+    // Some OpenCL stacks fail to link the float trig builtins (see
+    // cl_needs_trig_link_shim). -1 = not probed yet, 0 = stack is fine,
+    // 1 = every program needs the shim appended.
+    int trig_link_probe = -1;
+
     int adreno_wave_size = 64;
 
     cl_bool non_uniform_workgroups;
@@ -1505,9 +1510,65 @@ static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev,
     return NULL;
 }
 
+// libclc builds other than Mesa's fork export the float trig builtins but leave the
+// leaf they call, _Z37__clc_flush_denormal_if_not_supportedf, undefined. Every program
+// calling sin/cos/tan then fails to link ("nir_shader not fully linked") even though
+// the rest of the math library is fine. Defining that leaf in the program itself
+// satisfies the linker; the identity is what the driver does on devices that keep
+// denormals, and measured sin/cos accuracy stays at ~1 ulp.
+static const char * CL_TRIG_LINK_SHIM =
+    "\n__attribute__((overloadable)) float __clc_flush_denormal_if_not_supported(float x) { return x; }\n";
+
+// Probed once per context, with the same options the real kernels are built with:
+// only append the shim where it is actually needed, so stacks that define the symbol
+// themselves never see a duplicate.
+static bool cl_needs_trig_link_shim(ggml_backend_opencl_context * backend_ctx, const std::string & compile_opts) {
+    if (backend_ctx->trig_link_probe >= 0) {
+        return backend_ctx->trig_link_probe == 1;
+    }
+
+    backend_ctx->trig_link_probe = 0;
+
+    static const char * probe_src =
+        "kernel void ggml_cl_probe_trig(global float * o, float x) { o[0] = sin(x) + cos(x); }\n";
+
+    cl_int err;
+    cl_program p = clCreateProgramWithSource(backend_ctx->context, 1, &probe_src, NULL, &err);
+    if (err != CL_SUCCESS) {
+        return false;
+    }
+    const bool trig_links = clBuildProgram(p, 0, NULL, compile_opts.c_str(), NULL, NULL) == CL_SUCCESS;
+    clReleaseProgram(p);
+    if (trig_links) {
+        return false;
+    }
+
+    const std::string shimmed = std::string(probe_src) + CL_TRIG_LINK_SHIM;
+    const char * shimmed_src = shimmed.c_str();
+    p = clCreateProgramWithSource(backend_ctx->context, 1, &shimmed_src, NULL, &err);
+    if (err != CL_SUCCESS) {
+        return false;
+    }
+    if (clBuildProgram(p, 0, NULL, compile_opts.c_str(), NULL, NULL) == CL_SUCCESS) {
+        backend_ctx->trig_link_probe = 1;
+        GGML_LOG_WARN("ggml_opencl: sin/cos do not link on this OpenCL stack "
+                      "(incomplete libclc); working around it in every program\n");
+    }
+    clReleaseProgram(p);
+
+    return backend_ctx->trig_link_probe == 1;
+}
+
 static cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal = true, const char * tag = nullptr) {
     cl_context   ctx = backend_ctx->context;
     cl_device_id dev = backend_ctx->device;
+
+    std::string shimmed_source;
+    if (cl_needs_trig_link_shim(backend_ctx, compile_opts)) {
+        shimmed_source = program_buffer;
+        shimmed_source += CL_TRIG_LINK_SHIM;
+        program_buffer = shimmed_source.c_str();
+    }
 
     // Try the on-disk binary cache first. Falls through silently on miss or
     // any failure; never blocks the build path. Disabled cache => nullptr.
